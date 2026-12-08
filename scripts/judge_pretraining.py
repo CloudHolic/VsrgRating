@@ -17,14 +17,14 @@ from scipy import stats
 from vsrgrating.config import compose_config
 from vsrgrating.tracking import run_output, write_metrics
 
-CONFIGS = ("all", "no_mlm", "no_load", "scratch")
+CONFIGS = ("mlm_load", "mlm", "load", "scratch")
 # (minuend, subtrahend, what the difference measures); fixed before any valid score is read.
 COMPARISONS = (
-	("all", "scratch", "pretraining"),
-	("all", "no_mlm", "mlm"),
-	("all", "no_load", "load"),
-	("no_load", "scratch", "mlm_alone"),
-	("no_mlm", "scratch", "load_alone"),
+	("mlm_load", "scratch", "pretraining"),
+	("mlm_load", "load", "mlm"),
+	("mlm_load", "mlm", "load"),
+	("mlm", "scratch", "mlm_alone"),
+	("load", "scratch", "load_alone"),
 )
 # A difference counts when it clears t*SE overall or on 5K + 6K and falls below -t*SE on
 # neither 4K nor 7K.

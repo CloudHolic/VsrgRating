@@ -5,7 +5,7 @@ uv run scripts/pretrain.py +experiment=pretrain_all mode=train updates=20200 \
 	calibration=runs/pretrain_all/calibrate-L6
 uv run scripts/pretrain.py +experiment=pretrain_all mode=train updates=20200 \
 	calibration=runs/pretrain_all/calibrate-L6 branches=[2.0] \
-	resume=runs/pretrain_all/all-L6-seed20261127/stable_1.0.pt
+	resume=runs/pretrain_all/mlm_load-L6-seed20261127/stable_1.0.pt
 """
 
 import json
@@ -35,7 +35,7 @@ from vsrgrating.encoder.pretrain import (
 )
 from vsrgrating.tracking import run_output, write_metrics
 
-LOSSES = {(True, True): "all", (False, True): "no_mlm", (True, False): "no_load"}
+LOSSES = {(True, True): "mlm_load", (False, True): "load", (True, False): "mlm"}
 CALIBRATED = ("w_mlm", "w_load_tok", "w_load_pool", "clip")
 PROGRESS_EVERY = 100
 

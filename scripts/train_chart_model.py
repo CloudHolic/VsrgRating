@@ -2,7 +2,7 @@
 
 uv run --env-file .env scripts/train_chart_model.py +experiment=keys4to8_scratch fit.lr=3e-4
 uv run --env-file .env scripts/train_chart_model.py +experiment=keys4to8_scratch fit.lr=1e-4 \
-	model.pretrained=runs/pretrain_all/all-L6-seed20261127/branch_1.pt
+	model.pretrained=runs/pretrain_all/mlm_load-L6-seed20261127/branch_1.pt
 uv run --env-file .env scripts/train_chart_model.py +experiment=keys4to8_stats
 """
 

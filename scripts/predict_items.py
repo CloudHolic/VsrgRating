@@ -1,7 +1,7 @@
 """Predict the item parameters of one part with a trained chart model.
 
 uv run --env-file .env scripts/predict_items.py name=keys4to8_items part=valid \
-	model_run=runs/keys4to8_pretrained_full/pre-all-L6-seed20261127-1-lr0.0001-seed20261125
+	model_run=runs/keys4to8_pretrained_full/pre-mlm_load-L6-seed20261127-1-lr0.0001-seed20261125
 """
 
 import time
