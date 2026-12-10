@@ -1,10 +1,13 @@
 """Judge the pretraining configurations from their per-seed scores on one part.
 
 uv run scripts/judge_pretraining.py +experiment=judge_stage1 part=valid
+uv run scripts/judge_pretraining.py name=judge_pair part=valid paired_seeds=true \
+	'+gains.mlm_load=[runs/a,runs/b,runs/c]' '+gains.scratch=[runs/d,runs/e,runs/f]'
 """
 
 import json
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -50,23 +53,40 @@ def main(overrides: Annotated[list[str] | None, typer.Argument()] = None) -> Non
 	cfg = compose_config("judge_pretraining", overrides)
 	part = str(cfg.part)
 
-	scores = {name: read_scores([Path(d) for d in cfg.gains[name]], part) for name in CONFIGS}
-	tags = {f"gains.{name}": ",".join(cfg.gains[name]) for name in CONFIGS}
+	names, comparisons = configurations(cfg.gains)
+	paired = bool(cfg.paired_seeds)
+
+	scores = {name: read_scores([Path(d) for d in cfg.gains[name]], part) for name in names}
+	tags = {f"gains.{name}": ",".join(cfg.gains[name]) for name in names}
+	tags["paired_seeds"] = str(paired)
 
 	with run_output(cfg, overrides, part) as out:
 		start = time.perf_counter()
 
-		table = compare(scores)
+		table = compare(scores, comparisons, paired)
 		table.write_parquet(out / "judgment.parquet")
 
-		metrics = verdicts(table) | {
-			f"collapsed.{name}": float(scores[name].collapsed.sum()) for name in CONFIGS
+		metrics = verdicts(table, comparisons) | {
+			f"collapsed.{name}": float(scores[name].collapsed.sum()) for name in names
 		}
 		metrics["runtime_s"] = time.perf_counter() - start
 		write_metrics(out, tags, metrics, {})
 
 	print(table.select("comparison", "subset", "diff", "se", "t_crit", "ratio", "separation"))
 	print({k: v for k, v in metrics.items() if not k.startswith("collapsed")})
+
+
+def configurations(gains: Mapping[str, object]) -> tuple[list[str], list[tuple[str, str, str]]]:
+	"""The configurations given and the comparisons among them."""
+	if unknown := set(gains) - set(CONFIGS):
+		raise ValueError(f"unknown configurations {sorted(unknown)}; pick from {CONFIGS}")
+
+	names = [name for name in CONFIGS if name in gains]
+	comparisons = [c for c in COMPARISONS if c[0] in names and c[1] in names]
+	if not comparisons:
+		raise ValueError(f"nothing to compare among {names}")
+
+	return names, comparisons
 
 
 def read_scores(runs: list[Path], part: str) -> Scores:
@@ -109,24 +129,26 @@ def read_scores(runs: list[Path], part: str) -> Scores:
 	)
 
 
-def compare(scores: dict[str, Scores]) -> pl.DataFrame:
+def compare(
+	scores: dict[str, Scores], comparisons: Sequence[tuple[str, str, str]], paired: bool
+) -> pl.DataFrame:
 	"""Every comparison on every subset."""
 	rows: list[dict[str, float | str]] = []
 
-	for a, b, measure in COMPARISONS:
+	for a, b, measure in comparisons:
 		collapsed = float(scores[a].collapsed.sum() + scores[b].collapsed.sum())
 
 		for subset in SUBSETS:
 			rows.append(
 				{"comparison": f"{a} - {b}", "measure": measure, "subset": subset}
-				| difference(scores[a], scores[b], subset)
+				| difference(scores[a], scores[b], subset, paired)
 				| {"collapsed": collapsed}
 			)
 
 	return pl.DataFrame(rows)
 
 
-def difference(a: Scores, b: Scores, subset: str) -> dict[str, float | str]:
+def difference(a: Scores, b: Scores, subset: str, paired: bool) -> dict[str, float | str]:
 	"""The seed-mean difference A - B on `subset` and its standard error."""
 	if not np.array_equal(a.person_ids[subset], b.person_ids[subset]):
 		raise ValueError(f"the two configurations score different persons on {subset}")
@@ -140,7 +162,21 @@ def difference(a: Scores, b: Scores, subset: str) -> dict[str, float | str]:
 	d_person = a.persons[subset].mean(axis=0) - b.persons[subset].mean(axis=0)
 	var_person = d_person.size * float(d_person.var(ddof=1))
 
-	seed_terms = [_seed_term(s.totals[subset]) for s in (a, b)]
+	seed_diffs, paired_wins = "", float("nan")
+	if paired:
+		if a.totals[subset].size != b.totals[subset].size:
+			raise ValueError(
+				f"paired seeds need equal counts, got {a.totals[subset].size} and"
+				f" {b.totals[subset].size}"
+			)
+
+		diffs = a.totals[subset] - b.totals[subset]
+		seed_terms = [_seed_term(diffs)]
+		seed_diffs = ",".join(f"{d:.0f}" for d in diffs)
+		paired_wins = float((diffs > 0).sum())
+	else:
+		seed_terms = [_seed_term(s.totals[subset]) for s in (a, b)]
+
 	var_seed = sum(term for term, _ in seed_terms)
 	var = var_jack + var_person + var_seed
 	se = float(np.sqrt(var))
@@ -161,15 +197,18 @@ def difference(a: Scores, b: Scores, subset: str) -> dict[str, float | str]:
 		"seeds_a": float(a.totals[subset].size),
 		"seeds_b": float(b.totals[subset].size),
 		"separation": _separation(a.totals[subset], b.totals[subset]),
+		"paired": float(paired),
+		"seed_diffs": seed_diffs,
+		"paired_wins": paired_wins,
 	}
 
 
-def verdicts(table: pl.DataFrame) -> dict[str, float]:
+def verdicts(table: pl.DataFrame, comparisons: Sequence[tuple[str, str, str]]) -> dict[str, float]:
 	"""1 when a comparison counts, 0 when it does not, NaN when a configuration has fewer than
 	two seeds or a compared run has collapsed items (the judgment is held)."""
 	out = {}
 
-	for a, b, measure in COMPARISONS:
+	for a, b, measure in comparisons:
 		rows = table.filter(pl.col("comparison") == f"{a} - {b}")
 		row = {r["subset"]: r for r in rows.iter_rows(named=True)}
 		held = row["all"]["collapsed"] > 0 or min(row["all"]["seeds_a"], row["all"]["seeds_b"]) < 2

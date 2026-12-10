@@ -5,4 +5,5 @@ defaults:
 name: ???
 part: ???
 runs_root: runs
-gains: ???
+gains: {}
+paired_seeds: false
