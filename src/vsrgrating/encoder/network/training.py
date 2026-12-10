@@ -54,6 +54,7 @@ class FitConfig:
 	clip: float = 1.0
 	max_epochs: int = 60
 	patience: int = 10
+	eval_every: int = 1
 	token_budget: int = 32768
 	judgment_drop: float = 0.3
 	mirror: float = 0.5
@@ -72,10 +73,11 @@ class TrainData:
 
 @dataclass(frozen=True)
 class FitResult:
-	"""The epoch whose dev score was best and every epoch's record."""
+	"""The result of fit."""
 
 	best_epoch: int
 	history: list[dict[str, float]]
+	updates: int
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,12 @@ def fit(
 	on_epoch: Callable[[int, dict[str, float], ItemOutput], None] | None = None,
 ) -> FitResult:
 	"""Fit the model."""
+	if config.max_epochs < 1 or config.eval_every < 1:
+		raise ValueError(
+			f"max_epochs and eval_every must be at least 1, got {config.max_epochs} and "
+			f"{config.eval_every}"
+		)
+
 	device = next(model.parameters()).device
 	generator = torch.Generator().manual_seed(config.seed)
 
@@ -203,7 +211,9 @@ def fit(
 	# Without mirrored inputs every chart is drawn as it is.
 	sources = (train.inputs, train.mirrored if train.mirrored is not None else train.inputs)
 	history: list[dict[str, float]] = []
-	best = (-math.inf, 0, copy.deepcopy(model.state_dict()))
+	best_score, best_epoch, best_state = -math.inf, -1, copy.deepcopy(model.state_dict())
+	losses: list[float] = []
+	clipped = updates = 0
 
 	for epoch in range(config.max_epochs):
 		model.train()
@@ -211,7 +221,6 @@ def fit(
 		batches = token_batches(n_tokens, n_layouts, config.token_budget, segment, rng)
 
 		scale = train.cells.n_cells / len(batches)
-		losses, clipped = [], 0
 
 		for chosen in batches:
 			flips = rng.random(chosen.size) < config.mirror
@@ -231,8 +240,12 @@ def fit(
 
 			optimizer.step()
 			schedule.step()
+			updates += 1
 
 			losses.append(float(loss.detach()))
+
+		if (epoch + 1) % config.eval_every != 0 and epoch != config.max_epochs - 1:
+			continue
 
 		dev_out = predict(model, dev.inputs, scaler, config.token_budget)
 		dev_loglik = float(item_loglik(dev_out, dev_items, dev.cells, dev.mu, dev.cov).sum())
@@ -243,24 +256,29 @@ def fit(
 			"train_nll": float(np.mean(losses)),
 			"dev_loglik": dev_loglik,
 			"dev_loglik_per_cell": dev_loglik / dev.cells.n_cells,
-			"clipped": clipped / len(batches),
+			"clipped": clipped / len(losses),
 			"lr": float(schedule.get_last_lr()[0]),
 			**_sigma_watch("train", train_out.sigma, train_counts),
 			**_sigma_watch("dev", dev_out.sigma, dev_counts),
 		}
 		history.append(record)
+		losses, clipped = [], 0
 
 		if on_epoch is not None:
 			on_epoch(epoch, record, dev_out)
 
-		if dev_loglik > best[0]:
-			best = (dev_loglik, epoch, copy.deepcopy(model.state_dict()))
-		elif epoch - best[1] >= config.patience:
+		if dev_loglik > best_score:
+			best_score, best_epoch = dev_loglik, epoch
+			best_state = copy.deepcopy(model.state_dict())
+		elif epoch - max(best_epoch, 0) >= config.patience:
 			break
 
-	model.load_state_dict(best[2])
+	model.load_state_dict(best_state)
 
-	return FitResult(best[1], history)
+	if best_epoch < 0:
+		best_epoch = int(history[0]["epoch"])
+
+	return FitResult(best_epoch, history, updates)
 
 
 def fit_stats(

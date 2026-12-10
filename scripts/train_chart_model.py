@@ -6,7 +6,10 @@ uv run --env-file .env scripts/train_chart_model.py +experiment=keys4to8_scratch
 uv run --env-file .env scripts/train_chart_model.py +experiment=keys4to8_stats
 """
 
+import hashlib
+import math
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Annotated
@@ -58,6 +61,7 @@ from vsrgrating.tracking import run_output, write_metrics
 PARTS = ("train", "dev")
 # osu!mania narrows every window but the first by 3 ms per OD point.
 OD_STEP_MS = 3.0
+SUBSET_SALT = "vsrgrating-label-scarcity-2026-12-11"
 
 type Charts = list[list[LayoutInput]]
 type Record = tuple[dict[str, str], dict[str, float], dict[str, list[float]]]
@@ -80,6 +84,8 @@ class Part:
 def main(overrides: Annotated[list[str] | None, typer.Argument()] = None) -> None:
 	overrides = overrides or []
 	cfg = compose_config("train_chart_model", overrides)
+	if not 0.0 < cfg.subset.fraction <= 1.0:
+		raise ValueError(f"subset.fraction must be in (0, 1], got {cfg.subset.fraction}")
 	label = run_label(cfg)
 	check_new(cfg, label)
 
@@ -88,17 +94,23 @@ def main(overrides: Annotated[list[str] | None, typer.Argument()] = None) -> Non
 	posterior = load_posterior(Path(cfg.posterior_run))
 	split_dir = Path(cfg.split_root) / posterior.dataset_name / posterior.tags["dataset_hash"]
 	items = load_items(posterior, split_dir, Path(cfg.charts_root), PARTS)
-	charts, split_chords = read_charts(Path(cfg.charts_root), items.table)
+	table = train_subset(items.table, cfg.subset.fraction, cfg.subset.draw)
+	charts, split_chords = read_charts(Path(cfg.charts_root), table)
 	tokens = [tokenize(chart) for chart in charts]
 
-	train = part_of(posterior, items.table, "train", device)
-	dev = part_of(posterior, items.table, "dev", device)
+	train = part_of(posterior, table, "train", device)
+	dev = part_of(posterior, table, "dev", device)
 
 	tags = {
 		**posterior.tags,
 		"chart_index": items.chart_index,
 		"model_kind": str(cfg.model.kind),
 		"device": torch.cuda.get_device_name(device),
+		"subset_fraction": str(cfg.subset.fraction),
+		"subset_draw": str(cfg.subset.draw),
+		"subset_mapsets": str(train.table["beatmapset_id"].n_unique()),
+		"subset_items": str(train.table.height),
+		"subset_cells": str(train.cells.n_cells),
 	}
 
 	with run_output(cfg, overrides, label) as out:
@@ -120,6 +132,13 @@ def main(overrides: Annotated[list[str] | None, typer.Argument()] = None) -> Non
 
 
 def run_label(cfg: DictConfig) -> str:
+	if cfg.subset.fraction == 1.0:
+		return model_label(cfg)
+
+	return f"{model_label(cfg)}-f{cfg.subset.fraction:g}-d{cfg.subset.draw}"
+
+
+def model_label(cfg: DictConfig) -> str:
 	match cfg.model.kind:
 		case "encoder":
 			label = f"lr{cfg.fit.lr:g}-seed{cfg.fit.seed}"
@@ -166,6 +185,39 @@ def part_of(posterior: Posterior, table: pl.DataFrame, part: str, device: torch.
 	return Part(
 		rows, table[rows], cell_tensors(posterior, table["item_idx"].to_numpy()[rows], device)
 	)
+
+
+def train_subset(table: pl.DataFrame, fraction: float, draw: int) -> pl.DataFrame:
+	"""`table` with the train rows of only a `fraction` of each stratum's train mapsets, drawn by
+	`draw`; the other parts' rows untouched."""
+	if not 0.0 < fraction <= 1.0:
+		raise ValueError(f"fraction must be in (0, 1], got {fraction}")
+	if fraction == 1.0:
+		return table
+
+	set_keys: dict[int, set[int]] = {}
+	for set_id, keys in (
+		table.filter(pl.col("part") == "train").select("beatmapset_id", "keys").iter_rows()
+	):
+		set_keys.setdefault(set_id, set()).add(keys)
+
+	# A mapset with several key modes counts in its rarest one, as in the mapset split.
+	sets_with_key = Counter(key for found in set_keys.values() for key in found)
+	strata: dict[int, list[int]] = {}
+	for set_id, found in set_keys.items():
+		stratum = min(found, key=lambda key: (sets_with_key[key], key))
+		strata.setdefault(stratum, []).append(set_id)
+
+	chosen: list[int] = []
+	for members in strata.values():
+		members.sort(key=lambda set_id: _subset_order(set_id, draw))
+		chosen += members[: math.ceil(fraction * len(members))]
+
+	return table.filter((pl.col("part") != "train") | pl.col("beatmapset_id").is_in(chosen))
+
+
+def _subset_order(set_id: int, draw: int) -> str:
+	return hashlib.blake2b(f"{SUBSET_SALT}:{draw}:{set_id}".encode(), digest_size=8).hexdigest()
 
 
 def train_encoder(
@@ -244,11 +296,11 @@ def train_encoder(
 		out / "model.pt",
 	)
 
-	best = result.history[result.best_epoch]
+	best = next(h for h in result.history if h["epoch"] == result.best_epoch)
 	metrics = {
 		"parameters": float(sum(p.numel() for p in model.parameters())),
 		"best_epoch": float(result.best_epoch),
-		"epochs": float(len(result.history)),
+		"epochs": float(int(result.history[-1]["epoch"]) + 1),
 		"dev_loglik": best["dev_loglik"],
 		"dev_loglik_per_cell": best["dev_loglik_per_cell"],
 		**checks,
@@ -258,6 +310,7 @@ def train_encoder(
 		"pretrained": str(cfg.model.pretrained),
 		"scaler": str(cfg.scaler),
 		"scaler_digest": scaler.digest(),
+		"updates": str(result.updates),
 	}
 
 	return tags, metrics, series

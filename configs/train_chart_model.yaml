@@ -8,6 +8,9 @@ split_root: data/splits
 charts_root: data/charts
 runs_root: runs
 scaler: null
+subset:
+  fraction: 1.0
+  draw: 0
 model:
   kind: ???
   pretrained: null
@@ -31,6 +34,7 @@ fit:
   clip: 1.0
   max_epochs: 60
   patience: 10
+  eval_every: 1
   token_budget: 32768
   judgment_drop: 0.3
   mirror: 0.5
