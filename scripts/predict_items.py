@@ -5,16 +5,25 @@ uv run --env-file .env scripts/predict_items.py name=keys4to8_items part=valid \
 """
 
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
+import numpy as np
 import polars as pl
 import torch
 import typer
 from omegaconf import DictConfig, OmegaConf
 
 from vsrgrating.config import compose_config
-from vsrgrating.encoder.inputs import LayoutInput, layout_input, layouts, tokenize
+from vsrgrating.encoder.inputs import (
+	STATS_FEATURES,
+	ChartTokens,
+	chart_stats,
+	layout_input,
+	layouts,
+	tokenize,
+)
 from vsrgrating.encoder.network import (
 	ChartEncoder,
 	ChartItemModel,
@@ -23,6 +32,8 @@ from vsrgrating.encoder.network import (
 	ItemInit,
 	ItemOutput,
 	Scaler,
+	StatsModel,
+	VectorScaler,
 	load_chart,
 	load_items,
 	load_posterior,
@@ -45,20 +56,25 @@ def main(overrides: Annotated[list[str] | None, typer.Argument()] = None) -> Non
 	posterior = load_posterior(Path(source.posterior_run))
 	split_dir = Path(source.split_root) / posterior.dataset_name / posterior.tags["dataset_hash"]
 	items = load_items(posterior, split_dir, Path(source.charts_root), (str(cfg.part),))
-	charts = read_inputs(Path(source.charts_root), items.table)
-	model, scaler = load_model(model_run, device)
+	tokens = read_tokens(Path(source.charts_root), items.table)
 
 	tags = {
 		"model_run": str(model_run),
 		"part": str(cfg.part),
 		"chart_index": items.chart_index,
-		"scaler_digest": scaler.digest(),
 		"device": torch.cuda.get_device_name(device),
 	}
 
-	with run_output(cfg, overrides, label) as out:
-		start = time.perf_counter()
+	start = time.perf_counter()
+	if source.model.kind == "stats":
+		predicted = predict_stats(model_run, tokens, device)
+	else:
+		model, scaler = load_model(model_run, device)
+		tags["scaler_digest"] = scaler.digest()
+		charts = [[layout_input(t, m) for m in layouts(t.lanes)] for t in tokens]
 		predicted = predict(model, charts, scaler, source.fit.token_budget)
+
+	with run_output(cfg, overrides, label) as out:
 		write_item_params(
 			out / f"items_{cfg.part}.parquet", items.table.select("item_idx"), predicted
 		)
@@ -80,15 +96,9 @@ def check_new(cfg: DictConfig, label: str) -> None:
 		raise FileExistsError(f"{out} already holds a run")
 
 
-def read_inputs(charts_root: Path, table: pl.DataFrame) -> list[list[LayoutInput]]:
-	"""Every item's chart as played, under every layout of its lane count."""
-	charts = []
-
-	for row in table.iter_rows(named=True):
-		tokens = tokenize(load_chart(charts_root, row)[0])
-		charts.append([layout_input(tokens, m) for m in layouts(tokens.lanes)])
-
-	return charts
+def read_tokens(charts_root: Path, table: pl.DataFrame) -> list[ChartTokens]:
+	"""Every item's chart as played."""
+	return [tokenize(load_chart(charts_root, row)[0]) for row in table.iter_rows(named=True)]
 
 
 def load_model(model_run: Path, device: torch.device) -> tuple[ChartItemModel, Scaler]:
@@ -103,6 +113,20 @@ def load_model(model_run: Path, device: torch.device) -> tuple[ChartItemModel, S
 	model.load_state_dict(saved["model"])
 
 	return model.to(device), Scaler(**saved["scaler"])
+
+
+def predict_stats(
+	model_run: Path, tokens: Sequence[ChartTokens], device: torch.device
+) -> ItemOutput:
+	"""Item parameters from the summary-statistics baseline `train_chart_model.py` saved."""
+	# The scaler statistics are stored as numpy arrays, which weights_only loading refuses.
+	saved = torch.load(model_run / "model.pt", weights_only=False)
+	model = StatsModel(len(STATS_FEATURES), ItemInit(**saved["init"])).double()
+	model.load_state_dict(saved["model"])
+	rows = VectorScaler(**saved["scaler"]).apply(np.stack([chart_stats(t) for t in tokens]))
+
+	with torch.no_grad():
+		return model.to(device).eval()(torch.as_tensor(rows, dtype=torch.float64, device=device))
 
 
 def _finite(out: ItemOutput) -> bool:

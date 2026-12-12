@@ -2,6 +2,7 @@
 
 from .build import build
 from .config import DatasetConfig
+from .folds import mapset_folds
 from .load import Split, load_split, locate_dataset, split_persons, subset
 from .posterior import PosteriorCells, posterior_cells, split_hash
 from .query import connect, fetch_mania_beatmaps
@@ -28,6 +29,7 @@ __all__ = [
 	"is_test_mapset",
 	"load_split",
 	"locate_dataset",
+	"mapset_folds",
 	"posterior_cells",
 	"split_hash",
 	"split_mapsets",
